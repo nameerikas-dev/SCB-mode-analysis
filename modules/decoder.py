@@ -3,6 +3,8 @@ import numpy as np
 import copy
 import hashlib
 
+from modules.encoder import AES_apply_rounds, generate_counter_array
+
 try:
     from .preprocess import custom_image
     from .encoder import (
@@ -101,7 +103,7 @@ def normalize_decryption_key_material(key, name):
 
     raise TypeError(f"{name} should be the key returned by encryption, not a seed")
 
-def multiple_decryption(images, keys = None, length = None, key_length = None, mode_encryption = "AES", keys2 = None, key2 = None, counter_length = 0, hash_length = None, ivs = None, iv = None):
+def multiple_decryption(images, keys = None, length = None, key_length = None, mode_encryption = "ECB", keys2 = None, key2 = None, counter_length = 0, hash_length = None, ivs = None, iv = None):
     if keys2 is None and key2 is not None:
         keys2 = key2
     if ivs is None and iv is not None:
@@ -151,10 +153,10 @@ def multiple_decryption(images, keys = None, length = None, key_length = None, m
         entries.append(new_image)
     return entries
 
-def decryption(array, key, length = None, key_length = None, mode_encryption = "AES", key2 = None, counter_length = None, hash_length = None, iv = None):
+def decryption(array, key, length = None, key_length = None, mode_encryption = "ECB", key2 = None, counter_length = None, hash_length = None, iv = None):
     """
     input: array with bytes and the key returned by encryption
-    mode_encryption: "AES", "SCB", "CBC". Default input is "AES"
+    mode_encryption: "ECB", "SCB", "CBC", "CTR". Default input is "ECB"
     key_length: AES key length in bits, supported values are 128, 192, and 256
     output: transformed flattened matrix
     """
@@ -176,6 +178,8 @@ def decryption(array, key, length = None, key_length = None, mode_encryption = "
     elif mode_encryption == "CBC":
         if iv is None:
             return print("IV should be provided in decryption")
+    elif mode_encryption == "CTR":
+        pass
     return decrypt(array, key, length = length_bits, mode = mode_encryption, key2 = key2, counter_length = counter_length, hash_length = hash_length, iv = iv)
 
 def decrypt(array, key, **kwargs):
@@ -186,7 +190,7 @@ def decrypt(array, key, **kwargs):
     """
     length = kwargs.get("length")
     key_length = kwargs.get("key_length")
-    mode = kwargs.get("mode", "AES")
+    mode = kwargs.get("mode", "ECB")
     key2 = kwargs.get("key2")
     counter_length = kwargs.get("counter_length", None)
     hash_length = kwargs.get("hash_length")
@@ -195,7 +199,7 @@ def decrypt(array, key, **kwargs):
     length_bits = resolve_requested_key_length(length = length, key_length = key_length, key = key)
     block_length = resolve_block_length(length_bits)
 
-    if mode == "AES":
+    if mode in ("ECB", "AES"):
         decrypted = AES_inverse(array, key, block_length)
     elif mode == "SCB":
         if key2 is None:
@@ -207,6 +211,8 @@ def decrypt(array, key, **kwargs):
         if iv is None:
             return print("IV should be provided in decrypt")
         decrypted = CBC_inverse(array, key, block_length, iv)
+    elif mode == "CTR":
+        decrypted = CTR_inverse(array, key, block_length)
     else:
         return print("Incorrect mode")
     dec_array = np.frombuffer(decrypted, dtype=np.uint8)
@@ -239,6 +245,16 @@ def AES_single_block_inverse(block, key, length):
 
     round_keys = prepare_round_keys(key)
     return AES_apply_inverse_rounds(block, round_keys)
+
+def CTR_inverse(array, key, length):
+    block_length = resolve_block_length(length)
+    array = np.asarray(array, dtype=np.uint8).reshape(-1)
+    round_keys = ExpandRoundKeys(key)
+    num_of_blocks = len(array) // block_length
+    counter_array = generate_counter_array(num_of_blocks, block_length)
+    encrypted_counter_array = AES_apply_rounds(counter_array.reshape(-1, block_length), round_keys).reshape(-1)
+    decrypted_blocks = np.bitwise_xor(array, encrypted_counter_array)
+    return decrypted_blocks.reshape(-1).tobytes()
 
 def CBC_inverse(array, key, length, iv):
     block_length = resolve_block_length(length)

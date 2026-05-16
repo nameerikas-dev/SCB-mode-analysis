@@ -1,4 +1,4 @@
-#This file for encoding picture
+﻿#This file for encoding picture
 import numpy as np
 import hashlib
 import copy
@@ -179,7 +179,7 @@ def normalize_block_bytes(value, block_length, name):
 
     raise TypeError(f"{name} should be provided as an int, bytes, bytearray, or numpy array")
 
-def multiple_encryption(images: list[custom_image], key, length = None, key_length = None, mode_key = "Seed", mode_encryption = "AES", key2 = None, mode_key2 = "Seed", counter_length = None, hash_length = None, iv = None):
+def multiple_encryption(images: list[custom_image], key, length = None, key_length = None, mode_key = "Seed", mode_encryption = "ECB", key2 = None, mode_key2 = "Seed", counter_length = None, hash_length = None, iv = None):
     entries = []
     keys = []
     keys2 = None
@@ -188,7 +188,7 @@ def multiple_encryption(images: list[custom_image], key, length = None, key_leng
 
     if mode_encryption == "SCB":
         keys2 = []
-    if mode_encryption == "CBC":    
+    if mode_encryption == "CBC":
         ivs = []
 
     for image in images:
@@ -197,6 +197,12 @@ def multiple_encryption(images: list[custom_image], key, length = None, key_leng
         elapsed_time = time.perf_counter() - start_time
         new_image = copy.copy(image)
         new_image.array = entry.encrypted_array
+        new_image.encryption_mode = mode_encryption
+        new_image.key1 = entry.key
+        new_image.key2 = getattr(entry, "key2", None)
+        new_image.iv = getattr(entry, "iv", None)
+        if hasattr(entry, "key_length"):
+            new_image.key_length = entry.key_length
         keys.append(entry.key)
         if isinstance(keys2, list):
             keys2.append(getattr(entry, "key2", None))
@@ -214,11 +220,11 @@ def multiple_encryption(images: list[custom_image], key, length = None, key_leng
     }
     return dictionary
 
-def encryption(array, key, length = None, key_length = None, mode_key = "Seed", mode_encryption = "AES", key2 = None, mode_key2 = "Seed", counter_length = None, hash_length = None, iv = None):
+def encryption(array, key, length = None, key_length = None, mode_key = "Seed", mode_encryption = "ECB", key2 = None, mode_key2 = "Seed", counter_length = None, hash_length = None, iv = None):
     """
     input: array with bytes, mode and opt input, key length
     mode_key: "Seed", "Key". Default input is "Seed"
-    mode_encryption: "AES", "SCB", "CBC". Default input is "AES"
+    mode_encryption: "ECB", "SCB", "CBC", "CTR". Default input is "ECB"
     key_length: AES key length in bits, supported values are 128, 192, and 256
     output: class EncryptedResults object
     """
@@ -242,7 +248,9 @@ def encryption(array, key, length = None, key_length = None, mode_key = "Seed", 
         return print("Incorrect inputs")
 
     #Check encryption parameters
-    if mode_encryption == "SCB":
+    if mode_encryption in ("ECB", "AES"):
+        pass
+    elif mode_encryption == "SCB":
         if key2 is None:
             return print("Second key should be provided in encryption")
         elif mode_key2 == "Seed":
@@ -260,6 +268,8 @@ def encryption(array, key, length = None, key_length = None, mode_key = "Seed", 
             iv = generate_random_block(block_length)
         else:
             iv = normalize_block_bytes(iv, block_length, "IV")
+    elif mode_encryption == "CTR":
+        pass
 
     #Encrypt
     encrypted_array = encrypt(array, key, length = length_bits, mode = mode_encryption, key2 = key2, counter_length = counter_length, hash_length = hash_length, iv = iv)
@@ -268,7 +278,7 @@ def encryption(array, key, length = None, key_length = None, mode_key = "Seed", 
 def encrypt(array, key, **kwargs):
     """
     Input: array, key, key length
-    Optional input: mode ("AES", "SCB", "CBC", default = AES)
+    Optional input: mode ("ECB", "SCB", "CBC", "CTR", default = ECB)
     Output: encrypted array
     """
     allowed_kwargs = {"length", "key_length", "mode", "key2", "counter_length", "hash_length", "iv"}
@@ -279,7 +289,7 @@ def encrypt(array, key, **kwargs):
 
     length = kwargs.get("length")
     key_length = kwargs.get("key_length")
-    mode = kwargs.get("mode", "AES")
+    mode = kwargs.get("mode", "ECB")
     key2 = kwargs.get("key2")
     counter_length = kwargs.get("counter_length")
     hash_length = kwargs.get("hash_length")
@@ -288,7 +298,7 @@ def encrypt(array, key, **kwargs):
     length_bits = resolve_requested_key_length(length = length, key_length = key_length, key = key)
     block_length = resolve_block_length(length_bits)
 
-    if mode == "AES":
+    if mode in ("ECB", "AES"):
         encrypted = AES(array, key, block_length)
     elif mode == "SCB":
         if key2 is None:
@@ -300,8 +310,10 @@ def encrypt(array, key, **kwargs):
         if iv is None:
             return print("IV should be provided in encrypt")
         encrypted = CBC(array, key, block_length, iv)
+    elif mode == "CTR":
+        encrypted = CTR(array, key, block_length)
     else:
-        return print("Incorrect mode")
+        return print("Incorrect mode for encrypt")
     enc_array = np.frombuffer(encrypted, dtype=np.uint8)
     return enc_array
     
@@ -331,23 +343,27 @@ AES encryption
 def AES(array, key, length):
     block_length = resolve_block_length(length)
     array = np.asarray(array, dtype=np.uint8).reshape(-1)
-
-    if len(array) % block_length != 0:
-        raise ValueError(f"Array needs to be a multiple of {block_length} bytes")
-
     round_keys = ExpandRoundKeys(key)
     blocks = array.reshape(-1, block_length)
     encrypted_blocks = AES_apply_rounds(blocks, round_keys)
     return encrypted_blocks.reshape(-1).tobytes()
 
+def CTR(array, key, length):
+    block_length = resolve_block_length(length)
+    array = np.asarray(array, dtype=np.uint8).reshape(-1)
+    round_keys = ExpandRoundKeys(key)
+    num_of_blocks = len(array) // block_length
+    counter_array = generate_counter_array(num_of_blocks, block_length)
+    blocks = counter_array.reshape(-1, block_length)
+    encrypted_counter_array = AES_apply_rounds(blocks, round_keys)
+    encrypted_counter_array = encrypted_counter_array.reshape(-1)
+    encrypted_blocks = np.bitwise_xor(array, encrypted_counter_array)
+    return encrypted_blocks
+
 def CBC(array, key, length, iv):
     block_length = resolve_block_length(length)
     array = np.asarray(array, dtype=np.uint8).reshape(-1)
     iv = np.frombuffer(normalize_block_bytes(iv, block_length, "IV"), dtype=np.uint8)
-
-    if len(array) % block_length != 0:
-        raise ValueError(f"Array needs to be a multiple of {block_length} bytes")
-
     round_keys = ExpandRoundKeys(key)
     blocks = array.reshape(-1, block_length)
     encrypted_blocks = np.empty_like(blocks)
@@ -364,10 +380,6 @@ def CBC(array, key, length, iv):
 def AES_single_block(block, key, length):
     block_length = resolve_block_length(length)
     block = np.asarray(block, dtype=np.uint8).reshape(-1)
-
-    if block.size != block_length:
-        raise ValueError(f"Block should be exactly {block_length} bytes long")
-
     round_keys = prepare_round_keys(key)
     return AES_apply_rounds(block, round_keys)
 
@@ -404,7 +416,7 @@ def SCB(array, key1, key2, block_length=AES_BLOCK_BITS, counter_length=32, hash_
 
         if table.lookup(h):
             counter = table.increase_counter(h, counter_modulus)
-            new_block = generate_new_block_with_random_padding(key2, counter, h, block_length, counter_length)
+            new_block = generate_new_block(key2, counter, h, block_length, counter_length)
             Ci = AES_apply_rounds(new_block, round_keys)
         else:
             Ci = AES_apply_rounds(Mi, round_keys)
@@ -466,22 +478,6 @@ def generate_new_block(key2, counter, block_hash, block_length, counter_length, 
     combined = padding + counter_bytes + block_hash_bytes
     combined_array = np.frombuffer(combined, dtype=np.uint8)
     return np.bitwise_xor(combined_array, key2)
-
-def generate_new_block_with_random_padding(key2, counter, block_hash, block_length, counter_length):
-    """
-    Temporary helper for experimenting with random front padding in SCB repetition blocks.
-
-    Note: the current decoder expects zero padding, so blocks created with this helper
-    will not be recognized correctly unless the decoder is adjusted as well.
-    """
-    return generate_new_block(
-        key2,
-        counter,
-        block_hash,
-        block_length,
-        counter_length,
-        random_padding=True,
-    )
 
 '''
 ##############################################################################
@@ -627,3 +623,10 @@ def SubBytes(block):
     """
     block = np.asarray(block, dtype=np.uint8)
     return S_BOX[block]
+
+def generate_counter_array(num_blocks, block_length):
+    counter_array = np.zeros(num_blocks * block_length, dtype=np.uint8)
+    for i in range(num_blocks):
+        counter_value = i.to_bytes(block_length, byteorder='big')
+        counter_array[i * block_length:(i + 1) * block_length] = np.frombuffer(counter_value, dtype=np.uint8)
+    return counter_array

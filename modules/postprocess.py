@@ -137,6 +137,242 @@ def change_random_pixel_value(image_object, rng=None):
 
     return modified_image
 
+def flip_random_bit(image_object, rng=None):
+    """
+    Return a copy of image_object where one random plaintext bit is flipped.
+    The bit is chosen only from the unpadded image region.
+    """
+    if not isinstance(image_object, custom_image):
+        raise TypeError("image_object should be a custom_image instance")
+
+    pixel_count = image_object.height * image_object.width
+    if pixel_count <= 0:
+        raise ValueError("Image should contain at least one pixel")
+
+    if rng is None:
+        generator = np.random.default_rng()
+    elif isinstance(rng, (int, np.integer)):
+        generator = np.random.default_rng(int(rng))
+    else:
+        generator = rng
+
+    modified_image = copy.copy(image_object)
+    modified_image.array = np.array(image_object.array, copy=True)
+
+    pixel_index = int(generator.integers(0, pixel_count))
+    bit_offset = int(generator.integers(0, 8))
+    bit_mask = 1 << (7 - bit_offset)
+
+    original_value = int(modified_image.array[pixel_index])
+    new_value = original_value ^ bit_mask
+    modified_image.array[pixel_index] = new_value
+
+    modified_image.changed_pixel_index = pixel_index
+    modified_image.changed_pixel_coordinates = (
+        pixel_index // image_object.width,
+        pixel_index % image_object.width,
+    )
+    modified_image.changed_bit_offset = bit_offset
+    modified_image.changed_bit_index = pixel_index * 8 + bit_offset
+    modified_image.original_pixel_value = original_value
+    modified_image.changed_pixel_value = int(new_value)
+
+    return modified_image
+
+def _normalize_avalanche_vectors(avalanche_vectors):
+    matrix = np.asarray(avalanche_vectors, dtype=np.uint8)
+
+    if matrix.ndim == 1:
+        matrix = matrix.reshape(1, -1)
+    elif matrix.ndim != 2:
+        raise ValueError("avalanche_vectors should be a 1D vector or a 2D matrix")
+
+    if matrix.size == 0:
+        raise ValueError("avalanche_vectors should not be empty")
+
+    if np.any((matrix != 0) & (matrix != 1)):
+        raise ValueError("avalanche_vectors should contain only binary values")
+
+    return matrix
+
+def _safe_binary_correlation(left_values, right_values):
+    left = np.asarray(left_values, dtype=np.float64).reshape(-1)
+    right = np.asarray(right_values, dtype=np.float64).reshape(-1)
+
+    if left.size != right.size:
+        raise ValueError("Binary vectors should have the same length")
+
+    if left.size == 0:
+        raise ValueError("Binary vectors should not be empty")
+
+    if np.all(left == left[0]) or np.all(right == right[0]):
+        return 0.0
+
+    correlation_matrix = np.corrcoef(left, right)
+    return float(correlation_matrix[0, 1])
+
+def _encode_avalanche_column_patterns(avalanche_vectors):
+    matrix = _normalize_avalanche_vectors(avalanche_vectors)
+    sample_size = matrix.shape[0]
+
+    if sample_size > 63:
+        raise ValueError("Encoding avalanche column patterns supports up to 63 samples")
+
+    weights = (1 << np.arange(sample_size, dtype=np.uint64)).reshape(-1, 1)
+    return np.sum(matrix.astype(np.uint64) * weights, axis=0, dtype=np.uint64)
+
+def _decode_avalanche_pattern(pattern, sample_size):
+    pattern = int(pattern)
+    bits = [(pattern >> bit_index) & 1 for bit_index in range(sample_size)]
+    return np.asarray(bits, dtype=np.uint8)
+
+def calculate_avalanche_vector(original_ciphertext, modified_ciphertext):
+    """
+    Calculate the avalanche vector from Eq. (1) by XORing the two ciphertexts.
+    """
+    original_values = _extract_pixel_values(original_ciphertext).astype(np.uint8, copy=False)
+    modified_values = _extract_pixel_values(modified_ciphertext).astype(np.uint8, copy=False)
+
+    if original_values.size != modified_values.size:
+        raise ValueError("Ciphertexts should contain the same number of bytes")
+
+    changed_bytes = np.bitwise_xor(original_values, modified_values)
+    return np.unpackbits(changed_bytes).astype(np.uint8, copy=False)
+
+def calculate_avalanche_effect(avalanche_vectors):
+    """
+    Calculate the sample-based analogue of Eq. (2) from one or more avalanche vectors.
+    When multiple vectors are supplied, each row is treated as one observed trial.
+    """
+    matrix = _normalize_avalanche_vectors(avalanche_vectors)
+    sample_size, output_bit_count = matrix.shape
+    bit_change_counts = matrix.sum(axis=0, dtype=np.int64)
+
+    return {
+        "sample_size": int(sample_size),
+        "output_bit_count": int(output_bit_count),
+        "bit_change_counts": bit_change_counts,
+        "avalanche_effect": float(bit_change_counts.sum() / (sample_size * output_bit_count)),
+    }
+
+def calculate_avalanche_effect_from_counts(bit_change_counts, sample_size):
+    """
+    Calculate the sample-based analogue of Eq. (2) from accumulated bit-change counts.
+    """
+    counts = np.asarray(bit_change_counts, dtype=np.int64).reshape(-1)
+
+    if counts.size == 0:
+        raise ValueError("bit_change_counts should not be empty")
+    if sample_size <= 0:
+        raise ValueError("sample_size should be positive")
+
+    return {
+        "sample_size": int(sample_size),
+        "output_bit_count": int(counts.size),
+        "bit_change_counts": counts,
+        "avalanche_effect": float(counts.sum() / (sample_size * counts.size)),
+    }
+
+def calculate_pairwise_bit_independence(avalanche_vectors, left_bit_index, right_bit_index):
+    """
+    Calculate the sample-based analogue of Eq. (3) for one pair of output bits.
+    """
+    matrix = _normalize_avalanche_vectors(avalanche_vectors)
+    output_bit_count = matrix.shape[1]
+
+    if not 0 <= left_bit_index < output_bit_count:
+        raise IndexError("left_bit_index is out of range")
+    if not 0 <= right_bit_index < output_bit_count:
+        raise IndexError("right_bit_index is out of range")
+
+    correlation = _safe_binary_correlation(
+        matrix[:, left_bit_index],
+        matrix[:, right_bit_index],
+    )
+
+    return {
+        "left_bit_index": int(left_bit_index),
+        "right_bit_index": int(right_bit_index),
+        "correlation": float(correlation),
+        "bit_independence": float(abs(correlation)),
+    }
+
+def calculate_pairwise_bit_independence_from_patterns(left_pattern, right_pattern, sample_size):
+    """
+    Calculate the sample-based analogue of Eq. (3) for one pair of encoded
+    output-bit patterns collected across multiple trials.
+    """
+    left_values = _decode_avalanche_pattern(left_pattern, sample_size)
+    right_values = _decode_avalanche_pattern(right_pattern, sample_size)
+    correlation = _safe_binary_correlation(left_values, right_values)
+
+    return {
+        "correlation": float(correlation),
+        "bit_independence": float(abs(correlation)),
+    }
+
+def calculate_overall_bit_independence(avalanche_vectors):
+    """
+    Calculate the sample-based analogue of Eq. (4) as the maximal absolute
+    correlation across distinct output-bit pairs.
+    """
+    matrix = _normalize_avalanche_vectors(avalanche_vectors)
+    sample_size = matrix.shape[0]
+    column_patterns = _encode_avalanche_column_patterns(matrix)
+    return calculate_overall_bit_independence_from_patterns(column_patterns, sample_size)
+
+def calculate_overall_bit_independence_from_patterns(column_patterns, sample_size):
+    """
+    Calculate the sample-based analogue of Eq. (4) from encoded output-bit
+    patterns collected across multiple trials.
+    """
+    patterns = np.asarray(column_patterns, dtype=np.uint64).reshape(-1)
+
+    if patterns.size == 0:
+        raise ValueError("column_patterns should not be empty")
+    if sample_size <= 0:
+        raise ValueError("sample_size should be positive")
+
+    unique_patterns, first_indices = np.unique(patterns, return_index=True)
+
+    if unique_patterns.size < 2:
+        return {
+            "bit_independence": 0.0,
+            "left_bit_index": None,
+            "right_bit_index": None,
+            "unique_pattern_count": int(unique_patterns.size),
+        }
+
+    decoded_patterns = [
+        _decode_avalanche_pattern(pattern, sample_size)
+        for pattern in unique_patterns
+    ]
+
+    best_value = -1.0
+    best_pair = (None, None)
+
+    for left_index in range(len(decoded_patterns)):
+        for right_index in range(left_index + 1, len(decoded_patterns)):
+            correlation = abs(
+                _safe_binary_correlation(
+                    decoded_patterns[left_index],
+                    decoded_patterns[right_index],
+                )
+            )
+            if correlation > best_value:
+                best_value = correlation
+                best_pair = (
+                    int(first_indices[left_index]),
+                    int(first_indices[right_index]),
+                )
+
+    return {
+        "bit_independence": float(best_value),
+        "left_bit_index": best_pair[0],
+        "right_bit_index": best_pair[1],
+        "unique_pattern_count": int(unique_patterns.size),
+    }
+
 def save_image(image_object, saving_path=None):
     """
     Save a custom_image object using the naming pattern
